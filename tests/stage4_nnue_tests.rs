@@ -8,8 +8,8 @@ use std::sync::Arc;
 use tyagas::attacks;
 use tyagas::movegen::generate_legal_moves;
 use tyagas::nnue::{
-    feature_index, Accumulator, AccumulatorPair, AccumulatorStack, Network, HIDDEN_SIZE,
-    INPUT_SIZE, PADDED_NETWORK_BYTES, QA, RAW_NETWORK_BYTES,
+    feature_index, output_bucket, Accumulator, AccumulatorPair, AccumulatorStack, Network,
+    HIDDEN_SIZE, INPUT_SIZE, OUTPUT_BUCKETS, PADDED_NETWORK_BYTES, QA, RAW_NETWORK_BYTES,
 };
 use tyagas::position::{Position, STARTPOS_FEN};
 use tyagas::search::{self, SearchLimits, MATE_VALUE};
@@ -39,18 +39,27 @@ fn synthetic_network(seed: u64, weight_range: i32) -> Box<Network> {
         let v = (next_rand(&mut s) % 121) as i32 - 60;
         net.feature_bias.vals[h] = v as i16;
     }
-    for h in 0..(2 * HIDDEN_SIZE) {
-        let v = (next_rand(&mut s) % 257) as i32 - 128;
-        net.output_weights[h] = v as i16;
+    for b in 0..OUTPUT_BUCKETS {
+        for h in 0..(2 * HIDDEN_SIZE) {
+            let v = (next_rand(&mut s) % 257) as i32 - 128;
+            net.output_weights[b][h] = v as i16;
+        }
+        net.output_bias[b] = (17 + b as i16) * (if b % 2 == 0 { 1 } else { -1 });
     }
-    net.output_bias = 17;
     net
 }
 
 #[test]
 fn network_sizes_and_serialization_round_trip() {
-    assert_eq!(RAW_NETWORK_BYTES, 394_754);
-    assert_eq!(PADDED_NETWORK_BYTES, 394_816);
+    assert_eq!(RAW_NETWORK_BYTES, 803_856);
+    assert_eq!(PADDED_NETWORK_BYTES, 803_904);
+
+    assert_eq!(output_bucket(2), 0);
+    assert_eq!(output_bucket(5), 0);
+    assert_eq!(output_bucket(6), 1);
+    assert_eq!(output_bucket(17), 3);
+    assert_eq!(output_bucket(30), 7);
+    assert_eq!(output_bucket(32), 7);
 
     let net = synthetic_network(0x1234_5678, 80);
     let raw = net.to_bytes();
@@ -127,8 +136,10 @@ fn avx2_matches_scalar_for_eval_and_fused_kernels() {
 
     // Include extreme i16 weights to verify zero overflow in AVX2 i64 accumulation.
     let mut extreme_net = synthetic_network(0xFACE_0002, 50);
-    for h in 0..(2 * HIDDEN_SIZE) {
-        extreme_net.output_weights[h] = if h % 2 == 0 { i16::MAX } else { i16::MIN };
+    for b in 0..OUTPUT_BUCKETS {
+        for h in 0..(2 * HIDDEN_SIZE) {
+            extreme_net.output_weights[b][h] = if h % 2 == 0 { i16::MAX } else { i16::MIN };
+        }
     }
     let mut extreme_acc = AccumulatorPair::default();
     for i in 0..HIDDEN_SIZE {
@@ -136,17 +147,23 @@ fn avx2_matches_scalar_for_eval_and_fused_kernels() {
         extreme_acc.black.vals[i] = if i % 2 == 0 { QA + 100 } else { 127 };
     }
 
+    let test_pair = AccumulatorPair {
+        white: prev,
+        black: dst_scalar,
+    };
     for side in [Color::White, Color::Black] {
-        let s_eval = net.evaluate_scalar(&AccumulatorPair { white: prev, black: dst_scalar }, side);
-        let d_eval = net.evaluate(&AccumulatorPair { white: prev, black: dst_scalar }, side);
-        assert_eq!(s_eval, d_eval);
+        for bucket in 0..OUTPUT_BUCKETS {
+            let s_eval = net.evaluate_scalar(&test_pair, side, bucket);
+            let d_eval = net.evaluate(&test_pair, side, bucket);
+            assert_eq!(s_eval, d_eval);
 
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            assert_eq!(
-                extreme_net.evaluate_scalar(&extreme_acc, side),
-                extreme_net.evaluate_avx2(&extreme_acc, side)
-            );
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                assert_eq!(
+                    extreme_net.evaluate_scalar(&extreme_acc, side, bucket),
+                    extreme_net.evaluate_avx2(&extreme_acc, side, bucket)
+                );
+            }
         }
     }
 }
@@ -165,7 +182,11 @@ fn verify_incremental_tree(
         pos.to_fen()
     );
     assert_eq!(
-        net.evaluate(acc.current(), pos.side_to_move),
+        net.evaluate(
+            acc.current(),
+            pos.side_to_move,
+            output_bucket(pos.all_occupancy.count())
+        ),
         net.evaluate_position(pos)
     );
 
@@ -270,7 +291,7 @@ fn nnue_search_and_uci_evalfile_flow() {
     writeln!(stdin, "uci").unwrap();
     stdin.flush().unwrap();
     let uci_out = read_until("uciok");
-    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 6.0")));
+    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 7.0")));
     assert!(uci_out
         .iter()
         .any(|l| l == "option name EvalFile type string default <embedded>"));

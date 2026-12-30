@@ -6,22 +6,34 @@ use crate::position::Position;
 use crate::types::{Color, Move, PieceType, Square};
 
 pub const INPUT_SIZE: usize = 768;
-pub const HIDDEN_SIZE: usize = 256;
+pub const HIDDEN_SIZE: usize = 512;
+pub const OUTPUT_BUCKETS: usize = 8;
 pub const QA: i16 = 255;
 pub const QB: i16 = 64;
 pub const SCALE: i32 = 400;
 
 /// Raw parameter count in `i16` values:
-/// `l0w` (768 * 256) + `l0b` (256) + `l1w` (512) + `l1b` (1)
+/// `l0w` (768 * 512) + `l0b` (512) + `l1w` (8 * 1024) + `l1b` (8)
 pub const RAW_NETWORK_I16S: usize =
-    INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + 2 * HIDDEN_SIZE + 1;
+    INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * 2 * HIDDEN_SIZE + OUTPUT_BUCKETS;
 pub const RAW_NETWORK_BYTES: usize = RAW_NETWORK_I16S * 2;
 /// `bullet_lib` pads binary exports to a 64-byte boundary.
 pub const PADDED_NETWORK_BYTES: usize = (RAW_NETWORK_BYTES + 63) & !63;
 
-/// Default trained NNUE weights embedded directly in the binary (400 superbatches).
+/// Default trained NNUE weights embedded directly in the binary (`(768->512)x2->8` SCReLU).
 pub const EMBEDDED_NETWORK_BYTES: &[u8] =
-    include_bytes!("../trainer/checkpoints/chessbot-256-400/quantised.bin");
+    include_bytes!("../trainer/checkpoints/tyagas-512-ob8/quantised.bin");
+
+/// Maps total piece count (2..=32) to output bucket (0..=7), matching `bullet_lib::game::outputs::MaterialCount<8>`.
+#[inline(always)]
+pub const fn output_bucket(piece_count: u32) -> usize {
+    let b = (piece_count.saturating_sub(2) / 4) as usize;
+    if b < OUTPUT_BUCKETS {
+        b
+    } else {
+        OUTPUT_BUCKETS - 1
+    }
+}
 
 static EMBEDDED_NET: OnceLock<Arc<Network>> = OnceLock::new();
 
@@ -73,14 +85,14 @@ pub struct AccumulatorPair {
     pub black: Accumulator,
 }
 
-/// Perspective-based `(768 -> 256)x2 -> 1` SCReLU quantized NNUE network.
+/// Perspective-based `(768 -> 512)x2 -> 1` (8 output buckets) SCReLU quantized NNUE network.
 #[derive(Clone)]
 #[repr(C, align(64))]
 pub struct Network {
     pub feature_weights: [Accumulator; INPUT_SIZE],
     pub feature_bias: Accumulator,
-    pub output_weights: [i16; 2 * HIDDEN_SIZE],
-    pub output_bias: i16,
+    pub output_weights: [[i16; 2 * HIDDEN_SIZE]; OUTPUT_BUCKETS],
+    pub output_bias: [i16; OUTPUT_BUCKETS],
 }
 
 impl Network {
@@ -126,10 +138,14 @@ impl Network {
         for h in 0..HIDDEN_SIZE {
             net.feature_bias.vals[h] = read_i16();
         }
-        for h in 0..(2 * HIDDEN_SIZE) {
-            net.output_weights[h] = read_i16();
+        for b in 0..OUTPUT_BUCKETS {
+            for h in 0..(2 * HIDDEN_SIZE) {
+                net.output_weights[b][h] = read_i16();
+            }
         }
-        net.output_bias = read_i16();
+        for b in 0..OUTPUT_BUCKETS {
+            net.output_bias[b] = read_i16();
+        }
 
         debug_assert_eq!(cursor, RAW_NETWORK_BYTES);
         Ok(net)
@@ -151,43 +167,61 @@ impl Network {
         for h in 0..HIDDEN_SIZE {
             out.extend_from_slice(&self.feature_bias.vals[h].to_le_bytes());
         }
-        for h in 0..(2 * HIDDEN_SIZE) {
-            out.extend_from_slice(&self.output_weights[h].to_le_bytes());
+        for b in 0..OUTPUT_BUCKETS {
+            for h in 0..(2 * HIDDEN_SIZE) {
+                out.extend_from_slice(&self.output_weights[b][h].to_le_bytes());
+            }
         }
-        out.extend_from_slice(&self.output_bias.to_le_bytes());
+        for b in 0..OUTPUT_BUCKETS {
+            out.extend_from_slice(&self.output_bias[b].to_le_bytes());
+        }
         out
     }
 
     #[inline(always)]
-    pub fn evaluate_scalar(&self, acc: &AccumulatorPair, side_to_move: Color) -> i32 {
+    pub fn evaluate_scalar(
+        &self,
+        acc: &AccumulatorPair,
+        side_to_move: Color,
+        bucket: usize,
+    ) -> i32 {
+        debug_assert!(bucket < OUTPUT_BUCKETS);
         let (stm, ntm) = match side_to_move {
             Color::White => (&acc.white.vals, &acc.black.vals),
             Color::Black => (&acc.black.vals, &acc.white.vals),
         };
+        let weights = &self.output_weights[bucket];
 
         let mut total = 0i64;
         for i in 0..HIDDEN_SIZE {
             let v = (stm[i].clamp(0, QA)) as i64;
-            total += v * v * (self.output_weights[i] as i64);
+            total += v * v * (weights[i] as i64);
         }
         for i in 0..HIDDEN_SIZE {
             let v = (ntm[i].clamp(0, QA)) as i64;
-            total += v * v * (self.output_weights[HIDDEN_SIZE + i] as i64);
+            total += v * v * (weights[HIDDEN_SIZE + i] as i64);
         }
 
-        let output = total / (QA as i64) + (self.output_bias as i64);
+        let output = total / (QA as i64) + (self.output_bias[bucket] as i64);
         ((output * SCALE as i64) / ((QA as i64) * (QB as i64))) as i32
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn evaluate_avx2_inner(&self, acc: &AccumulatorPair, side_to_move: Color) -> i32 {
+    unsafe fn evaluate_avx2_inner(
+        &self,
+        acc: &AccumulatorPair,
+        side_to_move: Color,
+        bucket: usize,
+    ) -> i32 {
         use std::arch::x86_64::*;
 
+        debug_assert!(bucket < OUTPUT_BUCKETS);
         let (stm, ntm) = match side_to_move {
             Color::White => (&acc.white.vals, &acc.black.vals),
             Color::Black => (&acc.black.vals, &acc.white.vals),
         };
+        let weights = &self.output_weights[bucket];
 
         let zero = _mm256_setzero_si256();
         let qa = _mm256_set1_epi16(QA);
@@ -195,13 +229,13 @@ impl Network {
         let mut sum1 = _mm256_setzero_si256();
 
         let accumulate = |vals: &[i16; HIDDEN_SIZE],
-                          weights: &[i16],
+                          w_slice: &[i16],
                           s0: &mut __m256i,
                           s1: &mut __m256i| {
             let mut i = 0usize;
             while i < HIDDEN_SIZE {
                 let raw = _mm256_loadu_si256(vals.as_ptr().add(i) as *const __m256i);
-                let w = _mm256_loadu_si256(weights.as_ptr().add(i) as *const __m256i);
+                let w = _mm256_loadu_si256(w_slice.as_ptr().add(i) as *const __m256i);
                 let clamped = _mm256_min_epi16(_mm256_max_epi16(raw, zero), qa);
 
                 let v_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(clamped));
@@ -230,32 +264,39 @@ impl Network {
             }
         };
 
-        accumulate(stm, &self.output_weights[..HIDDEN_SIZE], &mut sum0, &mut sum1);
-        accumulate(ntm, &self.output_weights[HIDDEN_SIZE..], &mut sum0, &mut sum1);
+        accumulate(stm, &weights[..HIDDEN_SIZE], &mut sum0, &mut sum1);
+        accumulate(ntm, &weights[HIDDEN_SIZE..], &mut sum0, &mut sum1);
 
         let total_vec = _mm256_add_epi64(sum0, sum1);
         let mut lanes = [0i64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, total_vec);
         let total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
 
-        let output = total / (QA as i64) + (self.output_bias as i64);
+        let output = total / (QA as i64) + (self.output_bias[bucket] as i64);
         ((output * SCALE as i64) / ((QA as i64) * (QB as i64))) as i32
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub fn evaluate_avx2(&self, acc: &AccumulatorPair, side_to_move: Color) -> i32 {
+    pub fn evaluate_avx2(&self, acc: &AccumulatorPair, side_to_move: Color, bucket: usize) -> i32 {
         // SAFETY: Caller only runs on x86_64 when AVX2 is detected.
-        unsafe { self.evaluate_avx2_inner(acc, side_to_move) }
+        unsafe { self.evaluate_avx2_inner(acc, side_to_move, bucket) }
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    unsafe fn evaluate_neon_inner(&self, acc: &AccumulatorPair, side_to_move: Color) -> i32 {
+    unsafe fn evaluate_neon_inner(
+        &self,
+        acc: &AccumulatorPair,
+        side_to_move: Color,
+        bucket: usize,
+    ) -> i32 {
         use std::arch::aarch64::*;
 
+        debug_assert!(bucket < OUTPUT_BUCKETS);
         let (stm, ntm) = match side_to_move {
             Color::White => (&acc.white.vals, &acc.black.vals),
             Color::Black => (&acc.black.vals, &acc.white.vals),
         };
+        let weights = &self.output_weights[bucket];
 
         let zero = vdupq_n_s16(0);
         let qa = vdupq_n_s16(QA);
@@ -263,13 +304,13 @@ impl Network {
         let mut sum1 = vdupq_n_s64(0);
 
         let accumulate = |vals: &[i16; HIDDEN_SIZE],
-                          weights: &[i16],
+                          w_slice: &[i16],
                           s0: &mut int64x2_t,
                           s1: &mut int64x2_t| {
             let mut i = 0usize;
             while i < HIDDEN_SIZE {
                 let raw = vld1q_s16(vals.as_ptr().add(i));
-                let w = vld1q_s16(weights.as_ptr().add(i));
+                let w = vld1q_s16(w_slice.as_ptr().add(i));
                 let clamped = vminq_s16(vmaxq_s16(raw, zero), qa);
 
                 // Clamp guarantees values in [0, 255], so squares fit cleanly in i32 [0, 65025].
@@ -291,35 +332,36 @@ impl Network {
             }
         };
 
-        accumulate(stm, &self.output_weights[..HIDDEN_SIZE], &mut sum0, &mut sum1);
-        accumulate(ntm, &self.output_weights[HIDDEN_SIZE..], &mut sum0, &mut sum1);
+        accumulate(stm, &weights[..HIDDEN_SIZE], &mut sum0, &mut sum1);
+        accumulate(ntm, &weights[HIDDEN_SIZE..], &mut sum0, &mut sum1);
 
         let total_vec = vaddq_s64(sum0, sum1);
         let total = vgetq_lane_s64(total_vec, 0) + vgetq_lane_s64(total_vec, 1);
 
-        let output = total / (QA as i64) + (self.output_bias as i64);
+        let output = total / (QA as i64) + (self.output_bias[bucket] as i64);
         ((output * SCALE as i64) / ((QA as i64) * (QB as i64))) as i32
     }
 
     #[inline(always)]
-    pub fn evaluate(&self, acc: &AccumulatorPair, side_to_move: Color) -> i32 {
+    pub fn evaluate(&self, acc: &AccumulatorPair, side_to_move: Color, bucket: usize) -> i32 {
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx2") {
-                return unsafe { self.evaluate_avx2_inner(acc, side_to_move) };
+                return unsafe { self.evaluate_avx2_inner(acc, side_to_move, bucket) };
             }
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
-            return unsafe { self.evaluate_neon_inner(acc, side_to_move) };
+            return unsafe { self.evaluate_neon_inner(acc, side_to_move, bucket) };
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-        self.evaluate_scalar(acc, side_to_move)
+        self.evaluate_scalar(acc, side_to_move, bucket)
     }
 
     pub fn evaluate_position(&self, pos: &Position) -> i32 {
         let acc = AccumulatorPair::from_position(pos, self);
-        self.evaluate(&acc, pos.side_to_move)
+        let bucket = output_bucket(pos.all_occupancy.count());
+        self.evaluate(&acc, pos.side_to_move, bucket)
     }
 }
 

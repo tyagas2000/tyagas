@@ -3,10 +3,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-NET_ID="${NET_ID:-chessbot-256}"
+NET_ID="${NET_ID:-tyagas-512-ob8}"
 OUTPUT_DIR="${OUTPUT_DIR:-checkpoints}"
-SUPERBATCHES="${SUPERBATCHES:-400}"
-SAVE_RATE="${SAVE_RATE:-10}"
+SUPERBATCHES="${SUPERBATCHES:-160}"
+SAVE_RATE="${SAVE_RATE:-20}"
 THREADS="${THREADS:-4}"
 BINPACK_BUFFER_MB="${BINPACK_BUFFER_MB:-1024}"
 

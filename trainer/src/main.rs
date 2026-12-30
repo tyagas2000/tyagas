@@ -2,7 +2,7 @@ use std::env;
 use std::path::Path;
 
 use bullet_lib::{
-    game::inputs::Chess768,
+    game::{inputs::Chess768, outputs::MaterialCount},
     nn::optimiser::AdamW,
     trainer::{
         save::SavedFormat,
@@ -19,7 +19,8 @@ use bullet_lib::{
 };
 
 /// Must match `src/nnue.rs` exactly.
-const HIDDEN_SIZE: usize = 256;
+const HIDDEN_SIZE: usize = 512;
+const OUTPUT_BUCKETS: usize = 8;
 const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
@@ -54,11 +55,11 @@ fn main() {
         std::process::exit(1);
     }
 
-    let net_id: String = env::var("NET_ID").unwrap_or_else(|_| "chessbot-256".to_string());
+    let net_id: String = env::var("NET_ID").unwrap_or_else(|_| "tyagas-512-ob8".to_string());
     let output_dir: String = env::var("OUTPUT_DIR").unwrap_or_else(|_| "checkpoints".to_string());
-    let superbatches: usize = env_or("SUPERBATCHES", 400);
+    let superbatches: usize = env_or("SUPERBATCHES", 160);
     let start_superbatch: usize = env_or("START_SUPERBATCH", 1);
-    let save_rate: usize = env_or("SAVE_RATE", 10);
+    let save_rate: usize = env_or("SAVE_RATE", 20);
     let initial_lr: f32 = env_or("INITIAL_LR", 0.001);
     let final_lr: f32 = env_or("FINAL_LR", 0.00001);
     let wdl_weight: f32 = env_or("WDL_WEIGHT", 0.75);
@@ -76,21 +77,22 @@ fn main() {
         .dual_perspective()
         .optimiser(AdamW)
         .inputs(Chess768)
+        .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
         .save_format(&[
             SavedFormat::id("l0w").round().quantise::<i16>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            SavedFormat::id("l1w").round().quantise::<i16>(QB),
+            SavedFormat::id("l1w").round().quantise::<i16>(QB).transpose(),
             SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
         ])
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(|builder, stm_inputs, ntm_inputs| {
+        .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
             let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
-            let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, 1);
+            let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
 
             let stm_hidden = l0.forward(stm_inputs).screlu();
             let ntm_hidden = l0.forward(ntm_inputs).screlu();
             let hidden_layer = stm_hidden.concat(ntm_hidden);
-            l1.forward(hidden_layer)
+            l1.forward(hidden_layer).select(output_buckets)
         });
 
     if let Ok(ckpt_path) = env::var("LOAD_CHECKPOINT") {

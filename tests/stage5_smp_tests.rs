@@ -176,7 +176,7 @@ fn uci_threads_stop_and_embedded_nnue_default() {
     writeln!(stdin, "uci").unwrap();
     stdin.flush().unwrap();
     let uci_out = read_until("uciok");
-    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 6.0")));
+    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 7.0")));
     assert!(uci_out
         .iter()
         .any(|l| l == "option name Threads type spin default 1 min 1 max 64"));

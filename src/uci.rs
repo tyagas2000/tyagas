@@ -324,7 +324,7 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                println!("id name tyagas 6.0");
+                println!("id name tyagas 7.0");
                 println!("id author tyagas");
                 println!(
                     "option name Hash type spin default {DEFAULT_HASH_MB} min {MIN_HASH_MB} max {MAX_HASH_MB}"

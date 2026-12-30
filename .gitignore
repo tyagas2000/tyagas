@@ -11,9 +11,9 @@
 
 # Keep only the embedded default NNUE checkpoint required to build from source
 /trainer/checkpoints/*
-!/trainer/checkpoints/chessbot-256-400/
-/trainer/checkpoints/chessbot-256-400/*
-!/trainer/checkpoints/chessbot-256-400/quantised.bin
+!/trainer/checkpoints/tyagas-512-ob8/
+/trainer/checkpoints/tyagas-512-ob8/*
+!/trainer/checkpoints/tyagas-512-ob8/quantised.bin
 
 # Backup engine binaries and test PGNs
 /chessbot_main

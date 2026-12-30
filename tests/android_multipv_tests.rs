@@ -270,8 +270,9 @@ fn embedded_nnue_scalar_matches_simd_bit_exact() {
     for fen in fens {
         let pos = Position::from_fen(fen).unwrap();
         let acc = AccumulatorPair::from_position(&pos, &net);
-        let scalar = net.evaluate_scalar(&acc, pos.side_to_move);
-        let simd = net.evaluate(&acc, pos.side_to_move);
+        let bucket = nnue::output_bucket(pos.all_occupancy.count());
+        let scalar = net.evaluate_scalar(&acc, pos.side_to_move, bucket);
+        let simd = net.evaluate(&acc, pos.side_to_move, bucket);
         assert_eq!(scalar, simd, "scalar vs SIMD eval mismatch for {fen}");
     }
 }

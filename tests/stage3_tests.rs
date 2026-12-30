@@ -220,7 +220,7 @@ fn uci_hash_option_and_smothered_mate() {
     writeln!(stdin, "uci").unwrap();
     stdin.flush().unwrap();
     let uci_out = read_until("uciok");
-    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 6.0")));
+    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 7.0")));
     assert!(uci_out
         .iter()
         .any(|l| l == "option name Hash type spin default 64 min 1 max 4096"));

@@ -12,6 +12,7 @@ pub struct UndoState {
     pub ep_square: Option<Square>,
     pub halfmove_clock: u16,
     pub hash: u64,
+    pub pawn_key: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -32,6 +33,7 @@ pub struct Position {
     pub halfmove_clock: u16,
     pub fullmove_number: u16,
     pub hash: u64,
+    pub pawn_key: u64,
 }
 
 impl Position {
@@ -47,6 +49,7 @@ impl Position {
             halfmove_clock: 0,
             fullmove_number: 1,
             hash: 0,
+            pawn_key: 0,
         }
     }
 
@@ -156,6 +159,7 @@ impl Position {
         }
 
         pos.hash = pos.compute_hash();
+        pos.pawn_key = pos.compute_pawn_key();
         Ok(pos)
     }
 
@@ -266,6 +270,18 @@ impl Position {
         h
     }
 
+    pub fn compute_pawn_key(&self) -> u64 {
+        let mut pk = 0u64;
+        for c in 0..2 {
+            let mut bb = self.pieces[c][PieceType::Pawn.index()];
+            while bb.is_not_empty() {
+                let sq = bb.pop_lsb();
+                pk ^= ZOBRIST.piece_keys[c][PieceType::Pawn.index()][sq.index()];
+            }
+        }
+        pk
+    }
+
     #[inline(always)]
     pub fn king_square(&self, color: Color) -> Square {
         self.pieces[color.index()][PieceType::King.index()].lsb()
@@ -299,9 +315,11 @@ impl Position {
             ep_square: self.ep_square,
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
+            pawn_key: self.pawn_key,
         };
 
         let mut h = self.hash;
+        let mut pk = self.pawn_key;
 
         // Clear old ep hash
         if let Some(old_ep) = self.ep_square {
@@ -312,6 +330,9 @@ impl Position {
         // Remove moved piece from `from`
         self.remove_piece(moved_piece, from);
         h ^= ZOBRIST.piece_keys[us_idx][moved_pt.index()][from.index()];
+        if moved_pt == PieceType::Pawn {
+            pk ^= ZOBRIST.piece_keys[us_idx][PieceType::Pawn.index()][from.index()];
+        }
 
         // Remove captured piece
         if flags == Move::EN_PASSANT {
@@ -322,18 +343,28 @@ impl Position {
             };
             let cap_piece = Piece::new(them, PieceType::Pawn);
             self.remove_piece(cap_piece, cap_sq);
-            h ^= ZOBRIST.piece_keys[them_idx][PieceType::Pawn.index()][cap_sq.index()];
+            let pawn_key_delta = ZOBRIST.piece_keys[them_idx][PieceType::Pawn.index()][cap_sq.index()];
+            h ^= pawn_key_delta;
+            pk ^= pawn_key_delta;
         } else if let Some(cap_pt) = captured {
             let cap_piece = Piece::new(them, cap_pt);
             self.remove_piece(cap_piece, to);
-            h ^= ZOBRIST.piece_keys[them_idx][cap_pt.index()][to.index()];
+            let cap_key_delta = ZOBRIST.piece_keys[them_idx][cap_pt.index()][to.index()];
+            h ^= cap_key_delta;
+            if cap_pt == PieceType::Pawn {
+                pk ^= cap_key_delta;
+            }
         }
 
         // Place moved (or promoted) piece on `to`
         let placed_pt = m.promotion_piece().unwrap_or(moved_pt);
         let placed_piece = Piece::new(us, placed_pt);
         self.put_piece(placed_piece, to);
-        h ^= ZOBRIST.piece_keys[us_idx][placed_pt.index()][to.index()];
+        let placed_key_delta = ZOBRIST.piece_keys[us_idx][placed_pt.index()][to.index()];
+        h ^= placed_key_delta;
+        if placed_pt == PieceType::Pawn {
+            pk ^= placed_key_delta;
+        }
 
         // Handle special moves
         match flags {
@@ -397,6 +428,7 @@ impl Position {
         self.side_to_move = them;
         h ^= ZOBRIST.side_key;
         self.hash = h;
+        self.pawn_key = pk;
 
         undo
     }
@@ -468,6 +500,7 @@ impl Position {
         self.ep_square = undo.ep_square;
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
+        self.pawn_key = undo.pawn_key;
     }
 
     #[inline(always)]
@@ -621,6 +654,14 @@ impl Position {
             return Err(format!(
                 "Zobrist hash mismatch: incremental={:#018x}, computed={:#018x}",
                 self.hash, expected_hash
+            ));
+        }
+
+        let expected_pawn_key = self.compute_pawn_key();
+        if self.pawn_key != expected_pawn_key {
+            return Err(format!(
+                "Pawn Zobrist key mismatch: incremental={:#018x}, computed={:#018x}",
+                self.pawn_key, expected_pawn_key
             ));
         }
 
