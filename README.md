@@ -1,5 +1,7 @@
 # tyagas 6.0 — Rust NNUE Chess Engine
 
+[![CI](https://github.com/tyagas2000/tyagas/actions/workflows/ci.yml/badge.svg)](https://github.com/tyagas2000/tyagas/actions/workflows/ci.yml)
+
 **tyagas** is a high-performance, UCI-compatible chess engine written from scratch in pure Rust (zero external chess libraries), targeting both desktop x86_64 (AVX2) and mobile Android ARM64 (NEON, 16 KB page-size aligned).
 
 - **Companion Android App:** [ChessTrainer](https://github.com/tyagas2000/ChessTrainer) (offline multi-engine training, puzzles, and Game Review)
