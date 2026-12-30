@@ -1,0 +1,30 @@
+# Build outputs
+/target/
+/trainer/target/
+
+# Large training datasets and temporary logs/configs
+/data/
+*.binpack
+*.zst
+*.log
+/config.json
+
+# Keep only the embedded default NNUE checkpoint required to build from source
+/trainer/checkpoints/*
+!/trainer/checkpoints/chessbot-256-400/
+/trainer/checkpoints/chessbot-256-400/*
+!/trainer/checkpoints/chessbot-256-400/quantised.bin
+
+# Backup engine binaries and test PGNs
+/chessbot_main
+/chessbot_v*
+/tyagas_v*
+/tyagas
+/test_*.pgn
+/openings.pgn
+
+# Editor / OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
