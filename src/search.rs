@@ -150,6 +150,7 @@ fn select_softmax_candidate(
 const TIME_CHECK_MASK: u64 = 1023;
 const DEFAULT_MAX_DEPTH: u32 = 64;
 const MAX_HISTORY: i32 = 16_384;
+const MAX_CAP_HISTORY: i32 = 16_384;
 const CONT_HIST_STRIDE: usize = 12 * 64;
 const PAWN_CORR_SIZE: usize = 16_384;
 const PAWN_CORR_MASK: usize = PAWN_CORR_SIZE - 1;
@@ -195,6 +196,7 @@ fn lmr_reduction(depth: u32, moves_searched: usize) -> u32 {
 pub struct SearchLimits {
     pub max_depth: u32,
     pub depth_explicit: bool,
+    pub soft_nodes: Option<u64>,
     pub max_nodes: Option<u64>,
     pub move_time_ms: Option<u64>,
     pub wtime_ms: Option<u64>,
@@ -216,6 +218,7 @@ impl Default for SearchLimits {
         SearchLimits {
             max_depth: DEFAULT_MAX_DEPTH,
             depth_explicit: false,
+            soft_nodes: None,
             max_nodes: None,
             move_time_ms: None,
             wtime_ms: None,
@@ -392,10 +395,13 @@ struct WorkerScratch {
     prev_pv: Vec<Move>,
     killers: [[Move; 2]; MAX_PLY],
     history_table: Box<[[[i32; 64]; 64]; 2]>,
+    capture_history: Box<[[[i16; 6]; 64]; 12]>,
     cont_history: Box<[i16]>,
     moved_piece: [Option<(usize, usize)>; MAX_PLY],
     double_extensions: [u8; MAX_PLY],
     pawn_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
+    non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
+    minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     history: Vec<u64>,
     static_eval: [i32; MAX_PLY],
     acc_stack: Option<AccumulatorStack>,
@@ -409,13 +415,78 @@ impl WorkerScratch {
             prev_pv: Vec::with_capacity(MAX_PLY),
             killers: [[Move(0); 2]; MAX_PLY],
             history_table: Box::new([[[0i32; 64]; 64]; 2]),
+            capture_history: Box::new([[[0i16; 6]; 64]; 12]),
             cont_history: vec![0i16; CONT_HIST_STRIDE * CONT_HIST_STRIDE].into_boxed_slice(),
             moved_piece: [None; MAX_PLY],
             double_extensions: [0u8; MAX_PLY],
             pawn_corr: Box::new([[0i16; PAWN_CORR_SIZE]; 2]),
+            non_pawn_corr: Box::new([[[0i16; PAWN_CORR_SIZE]; 2]; 2]),
+            minor_corr: Box::new([[0i16; PAWN_CORR_SIZE]; 2]),
             history: Vec::with_capacity(256),
             static_eval: [INFINITY; MAX_PLY],
             acc_stack: None,
+        }
+    }
+
+    fn clear_tables(&mut self, clear_corr: bool) {
+        for side in self.history_table.iter_mut() {
+            for from in side.iter_mut() {
+                from.fill(0);
+            }
+        }
+        for p in self.capture_history.iter_mut() {
+            for to in p.iter_mut() {
+                to.fill(0);
+            }
+        }
+        self.cont_history.fill(0);
+        if clear_corr {
+            for side in self.pawn_corr.iter_mut() {
+                side.fill(0);
+            }
+            for stm in self.non_pawn_corr.iter_mut() {
+                for color in stm.iter_mut() {
+                    color.fill(0);
+                }
+            }
+            for side in self.minor_corr.iter_mut() {
+                side.fill(0);
+            }
+        }
+    }
+
+    fn prepare_datagen(
+        &mut self,
+        pos: &Position,
+        history: &[u64],
+        nnue: Option<&Network>,
+        new_game: bool,
+    ) {
+        self.pv_len.fill(0);
+        self.prev_pv.clear();
+        self.killers = [[Move(0); 2]; MAX_PLY];
+        self.moved_piece = [None; MAX_PLY];
+        self.double_extensions.fill(0);
+        self.static_eval.fill(INFINITY);
+        if new_game {
+            self.clear_tables(true);
+        }
+        self.history.clear();
+        self.history.extend_from_slice(history);
+        if self.history.last().copied() != Some(pos.hash) {
+            self.history.push(pos.hash);
+        }
+        match nnue {
+            Some(net) => {
+                if let Some(acc) = self.acc_stack.as_mut() {
+                    acc.reset(pos, net);
+                } else {
+                    self.acc_stack = Some(AccumulatorStack::new(pos, net, MAX_PLY + 4));
+                }
+            }
+            None => {
+                self.acc_stack = None;
+            }
         }
     }
 
@@ -426,17 +497,7 @@ impl WorkerScratch {
         self.moved_piece = [None; MAX_PLY];
         self.double_extensions.fill(0);
         self.static_eval.fill(INFINITY);
-        for side in self.history_table.iter_mut() {
-            for from in side.iter_mut() {
-                from.fill(0);
-            }
-        }
-        self.cont_history.fill(0);
-        if history.len() <= 2 {
-            for side in self.pawn_corr.iter_mut() {
-                side.fill(0);
-            }
-        }
+        self.clear_tables(history.len() <= 2);
         self.history.clear();
         self.history.extend_from_slice(history);
         if self.history.last().copied() != Some(pos.hash) {
@@ -568,14 +629,18 @@ impl<'a> Searcher<'a> {
     #[inline(always)]
     fn evaluate(&self, pos: &Position) -> i32 {
         let raw = self.evaluate_raw(pos);
-        let corr = if self.play_style == PlayStyle::Balanced {
-            self.scratch.pawn_corr[pos.side_to_move.index()]
-                [(pos.pawn_key as usize) & PAWN_CORR_MASK] as i32
-                / PAWN_CORR_GRAIN
-        } else {
-            0
-        };
         let adjusted = if self.play_style == PlayStyle::Balanced {
+            let us = pos.side_to_move.index();
+            let pawn_c = self.scratch.pawn_corr[us][(pos.pawn_key as usize) & PAWN_CORR_MASK] as i32;
+            let w_np_c = self.scratch.non_pawn_corr[us][0]
+                [(pos.non_pawn_key[0] as usize) & PAWN_CORR_MASK] as i32;
+            let b_np_c = self.scratch.non_pawn_corr[us][1]
+                [(pos.non_pawn_key[1] as usize) & PAWN_CORR_MASK] as i32;
+            let minor_c =
+                self.scratch.minor_corr[us][(pos.minor_key as usize) & PAWN_CORR_MASK] as i32;
+            let corr = ((pawn_c * 4 + (w_np_c + b_np_c) * 3 + minor_c * 2)
+                / (12 * PAWN_CORR_GRAIN))
+                .clamp(-80, 80);
             raw + corr
         } else {
             raw + eval::style_adjustment(pos, self.play_style, self.root_color)
@@ -584,11 +649,55 @@ impl<'a> Searcher<'a> {
     }
 
     #[inline(always)]
-    fn update_pawn_corr(&mut self, color: Color, pawn_key: u64, depth: u32, diff: i32) {
+    fn update_corr_entry(entry: &mut i16, bonus: i32) {
+        let cur = *entry as i32;
+        let updated =
+            (cur + bonus - (cur * bonus.abs()) / PAWN_CORR_LIMIT).clamp(-PAWN_CORR_LIMIT, PAWN_CORR_LIMIT);
+        *entry = updated as i16;
+    }
+
+    #[inline(always)]
+    fn update_corr_history(&mut self, pos: &Position, depth: u32, diff: i32) {
         let weight = ((depth + 1) as i32).min(16);
-        let clamped_diff = diff.clamp(-256, 256);
-        let entry = &mut self.scratch.pawn_corr[color.index()][(pawn_key as usize) & PAWN_CORR_MASK];
-        let updated = (*entry as i32 + clamped_diff * weight).clamp(-PAWN_CORR_LIMIT, PAWN_CORR_LIMIT);
+        let bonus = (diff.clamp(-256, 256) * weight).clamp(-2048, 2048);
+        let us = pos.side_to_move.index();
+        Self::update_corr_entry(
+            &mut self.scratch.pawn_corr[us][(pos.pawn_key as usize) & PAWN_CORR_MASK],
+            bonus,
+        );
+        Self::update_corr_entry(
+            &mut self.scratch.non_pawn_corr[us][0]
+                [(pos.non_pawn_key[0] as usize) & PAWN_CORR_MASK],
+            bonus,
+        );
+        Self::update_corr_entry(
+            &mut self.scratch.non_pawn_corr[us][1]
+                [(pos.non_pawn_key[1] as usize) & PAWN_CORR_MASK],
+            bonus,
+        );
+        Self::update_corr_entry(
+            &mut self.scratch.minor_corr[us][(pos.minor_key as usize) & PAWN_CORR_MASK],
+            bonus,
+        );
+    }
+
+    #[inline(always)]
+    fn capture_victim_pt(pos: &Position, m: Move) -> PieceType {
+        if m.is_en_passant() {
+            PieceType::Pawn
+        } else {
+            pos.mailbox[m.to().index()]
+                .map(|p| p.piece_type())
+                .unwrap_or(PieceType::Pawn)
+        }
+    }
+
+    #[inline(always)]
+    fn update_capture_history(&mut self, p12: usize, to_sq: usize, victim_pt: usize, bonus: i32) {
+        let entry = &mut self.scratch.capture_history[p12][to_sq][victim_pt];
+        let cur = *entry as i32;
+        let updated =
+            (cur + bonus - (cur * bonus.abs()) / MAX_CAP_HISTORY).clamp(-MAX_CAP_HISTORY, MAX_CAP_HISTORY);
         *entry = updated as i16;
     }
 
@@ -690,6 +799,13 @@ impl<'a> Searcher<'a> {
                 score += self.scratch.cont_history[prev_idx * CONT_HIST_STRIDE + cur_idx] as i32;
             }
         }
+        if ply >= 4 {
+            if let Some((prev_p12, prev_to)) = self.scratch.moved_piece[ply - 4] {
+                let prev_idx = prev_p12 * 64 + prev_to;
+                score +=
+                    self.scratch.cont_history[prev_idx * CONT_HIST_STRIDE + cur_idx] as i32 / 2;
+            }
+        }
         score
     }
 
@@ -711,6 +827,16 @@ impl<'a> Searcher<'a> {
                 let entry = &mut self.scratch.cont_history[prev_idx * CONT_HIST_STRIDE + cur_idx];
                 let cur = *entry as i32;
                 let updated = cur + bonus - (cur * bonus.abs()) / MAX_HISTORY;
+                *entry = updated.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
+            }
+        }
+        if ply >= 4 {
+            if let Some((prev_p12, prev_to)) = self.scratch.moved_piece[ply - 4] {
+                let prev_idx = prev_p12 * 64 + prev_to;
+                let entry = &mut self.scratch.cont_history[prev_idx * CONT_HIST_STRIDE + cur_idx];
+                let cur = *entry as i32;
+                let b4 = bonus / 2;
+                let updated = cur + b4 - (cur * b4.abs()) / MAX_HISTORY;
                 *entry = updated.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
             }
         }
@@ -760,22 +886,24 @@ impl<'a> Searcher<'a> {
 
             if m.is_capture() || m.is_promotion() {
                 let mut mvv_lva = 0i32;
+                let mut cap_hist = 0i32;
                 if m.is_capture() {
-                    let victim_pt = if m.is_en_passant() {
-                        PieceType::Pawn
-                    } else {
-                        pos.mailbox[m.to().index()]
-                            .map(|p| p.piece_type())
-                            .unwrap_or(PieceType::Pawn)
-                    };
-                    let attacker_pt = pos.mailbox[m.from().index()]
+                    let victim_pt = Self::capture_victim_pt(pos, m);
+                    let attacker_piece = pos.mailbox[m.from().index()];
+                    let attacker_pt = attacker_piece
                         .map(|p| p.piece_type())
                         .unwrap_or(PieceType::Pawn);
-                    mvv_lva += 10_000 + MVV_LVA_VALUES[victim_pt.index()] * 10
-                        - MVV_LVA_VALUES[attacker_pt.index()];
+                    mvv_lva += 100_000 + MVV_LVA_VALUES[victim_pt.index()] * 1024
+                        - MVV_LVA_VALUES[attacker_pt.index()] * 64;
+                    if let Some(ap) = attacker_piece {
+                        let p12 = piece_12(ap.color(), ap.piece_type());
+                        cap_hist = self.scratch.capture_history[p12][m.to().index()]
+                            [victim_pt.index()] as i32;
+                    }
+                    mvv_lva += cap_hist / 32;
                 }
                 if let Some(promo_pt) = m.promotion_piece() {
-                    mvv_lva += 8_000 + MVV_LVA_VALUES[promo_pt.index()] * 10;
+                    mvv_lva += 80_000 + MVV_LVA_VALUES[promo_pt.index()] * 1024;
                 }
                 // Good/equal captures (SEE >= 0) above killers; losing captures below quiets.
                 if m.is_promotion() || see::see(pos, m, 0) {
@@ -1226,6 +1354,10 @@ impl<'a> Searcher<'a> {
         let mut quiets_tried = [Move(0); MAX_MOVES];
         let mut quiets_tried_p12 = [0u8; MAX_MOVES];
         let mut quiets_count = 0usize;
+        let mut captures_tried = [Move(0); MAX_MOVES];
+        let mut captures_tried_p12 = [0u8; MAX_MOVES];
+        let mut captures_tried_victim = [0u8; MAX_MOVES];
+        let mut captures_count = 0usize;
         let mut searched_count = 0usize;
 
         for moves_searched in 0..len {
@@ -1240,6 +1372,11 @@ impl<'a> Searcher<'a> {
             let p12 = pos.mailbox[m.from().index()]
                 .map(|p| piece_12(p.color(), p.piece_type()))
                 .unwrap_or(0);
+            let victim_pt = if m.is_capture() {
+                Self::capture_victim_pt(pos, m).index()
+            } else {
+                0
+            };
 
             // Singular Extensions (+ double extension on non-PV, Multi-Cut when s_beta >= beta)
             let mut extension = 0i32;
@@ -1304,7 +1441,7 @@ impl<'a> Searcher<'a> {
             let undo = pos.make_move(m);
             let gives_check = pos.in_check(tables);
 
-            // Pre-search pruning (LMP + SEE pruning) at low depths, never pruning checks or promotions.
+            // Pre-search pruning (LMP + History + SEE pruning) at low depths, never pruning checks or promotions.
             if !is_root
                 && searched_count > 0
                 && best_score > -MATE_THRESHOLD
@@ -1322,6 +1459,20 @@ impl<'a> Searcher<'a> {
                         pos.unmake_move(m, undo);
                         continue;
                     }
+                    if depth <= 3 && m != killer0 && m != killer1 && searched_count >= 5 {
+                        let qhist = self.scratch.history_table[us_idx][m.from().index()]
+                            [m.to().index()]
+                            + self.cont_hist_score(ply, p12, m.to().index());
+                        let hist_limit = if improving {
+                            -7000 * depth as i32
+                        } else {
+                            -5000 * depth as i32
+                        };
+                        if qhist < hist_limit {
+                            pos.unmake_move(m, undo);
+                            continue;
+                        }
+                    }
                 }
                 if !is_pv && is_quiet && depth <= 5 {
                     let thresh = -20 * (depth as i32) * (depth as i32);
@@ -1331,7 +1482,12 @@ impl<'a> Searcher<'a> {
                     }
                     let _ = pos.make_move(m);
                 } else if !is_quiet && depth <= 7 {
-                    let thresh = -90 * (depth as i32);
+                    let cap_hist = if m.is_capture() {
+                        self.scratch.capture_history[p12][m.to().index()][victim_pt] as i32
+                    } else {
+                        0
+                    };
+                    let thresh = (-90 * (depth as i32) - cap_hist / 256).min(0);
                     pos.unmake_move(m, undo);
                     if !see::see(pos, m, thresh) {
                         continue;
@@ -1375,7 +1531,7 @@ impl<'a> Searcher<'a> {
                     }
                     let hist = self.scratch.history_table[us_idx][m.from().index()][m.to().index()]
                         + self.cont_hist_score(ply, p12, m.to().index());
-                    let hist_adj = (hist / 12_000).clamp(-2, 2);
+                    let hist_adj = (hist / 14_000).clamp(-2, 2);
                     let r_adj = (r as i32 - hist_adj).max(0);
                     r = r_adj as u32;
                 }
@@ -1446,9 +1602,9 @@ impl<'a> Searcher<'a> {
                 self.scratch.pv_len[ply] = child_end;
 
                 if alpha >= beta {
+                    let bonus = (300 * depth as i32 - 250).clamp(16, 2000);
                     if is_quiet {
                         self.update_killer(ply, m);
-                        let bonus = (300 * depth as i32 - 250).clamp(16, 2000);
                         self.update_history(us, m, bonus);
                         self.update_cont_hist(ply, p12, m.to().index(), bonus);
                         for qi in 0..quiets_count {
@@ -1457,6 +1613,14 @@ impl<'a> Searcher<'a> {
                             self.update_history(us, qm, -bonus);
                             self.update_cont_hist(ply, qp12, qm.to().index(), -bonus);
                         }
+                    } else if m.is_capture() {
+                        self.update_capture_history(p12, m.to().index(), victim_pt, bonus);
+                    }
+                    for ci in 0..captures_count {
+                        let cm = captures_tried[ci];
+                        let cp12 = captures_tried_p12[ci] as usize;
+                        let cvictim = captures_tried_victim[ci] as usize;
+                        self.update_capture_history(cp12, cm.to().index(), cvictim, -bonus);
                     }
                     break;
                 }
@@ -1466,6 +1630,11 @@ impl<'a> Searcher<'a> {
                 quiets_tried[quiets_count] = m;
                 quiets_tried_p12[quiets_count] = p12 as u8;
                 quiets_count += 1;
+            } else if m.is_capture() {
+                captures_tried[captures_count] = m;
+                captures_tried_p12[captures_count] = p12 as u8;
+                captures_tried_victim[captures_count] = victim_pt as u8;
+                captures_count += 1;
             }
         }
 
@@ -1488,7 +1657,7 @@ impl<'a> Searcher<'a> {
                 && !(best_score >= beta && best_score <= static_eval)
                 && !(best_score <= orig_alpha && best_score >= static_eval)
             {
-                self.update_pawn_corr(us, pos.pawn_key, depth, best_score - static_eval);
+                self.update_corr_history(pos, depth, best_score - static_eval);
             }
         }
 
@@ -1584,7 +1753,50 @@ fn run_main_thread(
     print_info: bool,
     scratch: &mut WorkerScratch,
 ) -> SearchResult {
-    scratch.prepare(pos, history, nnue);
+    run_main_thread_inner(
+        pos,
+        history,
+        tt,
+        nnue,
+        limits,
+        budget,
+        fallback_move,
+        root_move_count,
+        max_depth,
+        shared_nodes,
+        start_time,
+        stop_flag,
+        search_stop,
+        print_info,
+        scratch,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_main_thread_inner(
+    pos: &mut Position,
+    history: &[u64],
+    tt: &TranspositionTable,
+    nnue: Option<&Network>,
+    limits: &SearchLimits,
+    budget: TimeBudget,
+    fallback_move: Move,
+    root_move_count: usize,
+    max_depth: u32,
+    shared_nodes: &AtomicU64,
+    start_time: Instant,
+    stop_flag: &AtomicBool,
+    search_stop: &AtomicBool,
+    print_info: bool,
+    scratch: &mut WorkerScratch,
+    prepare_full: bool,
+) -> SearchResult {
+    if prepare_full {
+        scratch.prepare(pos, history, nnue);
+    } else {
+        scratch.prepare_datagen(pos, history, nnue, false);
+    }
 
     let root_color = pos.side_to_move;
     let strength = if limits.limit_strength {
@@ -1803,6 +2015,11 @@ fn run_main_thread(
             prev_best_move = best_move;
             prev_score = best_score;
 
+            if let Some(soft_nodes) = limits.soft_nodes {
+                if searcher.total_nodes() >= soft_nodes {
+                    break;
+                }
+            }
             if let Some(max_nodes) = searcher.max_nodes {
                 if searcher.total_nodes() >= max_nodes {
                     break;
@@ -2016,6 +2233,11 @@ fn run_main_thread(
             prev_best_move = best_move;
             prev_score = best_score;
 
+            if let Some(soft_nodes) = limits.soft_nodes {
+                if searcher.total_nodes() >= soft_nodes {
+                    break;
+                }
+            }
             if let Some(max_nodes) = searcher.max_nodes {
                 if searcher.total_nodes() >= max_nodes {
                     break;
@@ -2582,4 +2804,98 @@ pub fn search(
             &mut scratch,
         )
     })
+}
+
+/// Reusable single-threaded searcher for high-throughput lock-free self-play data generation.
+pub struct LocalDatagenSearcher {
+    tt: TranspositionTable,
+    scratch: WorkerScratch,
+}
+
+impl LocalDatagenSearcher {
+    pub fn new(hash_mb: usize) -> Self {
+        attacks::init();
+        let _ = lmr_table();
+        LocalDatagenSearcher {
+            tt: TranspositionTable::new(hash_mb.max(1)),
+            scratch: WorkerScratch::new(),
+        }
+    }
+
+    /// Resets TT and history/correction tables between independent self-play games.
+    pub fn clear_for_new_game(&mut self) {
+        self.tt.clear();
+        self.scratch.clear_tables(true);
+    }
+
+    /// Searches `pos` with a soft node limit (checked between depths) and hard node cap.
+    /// Does not reallocate or memset large history tables on every move within a game.
+    pub fn search_nodes(
+        &mut self,
+        pos: &mut Position,
+        history: &[u64],
+        nnue: &Network,
+        soft_nodes: u64,
+        hard_nodes: u64,
+        stop_flag: &AtomicBool,
+    ) -> SearchResult {
+        self.tt.new_search();
+
+        let mut root_moves = MoveList::new();
+        generate_legal_moves(pos, &mut root_moves);
+        if root_moves.is_empty() {
+            let score = if pos.in_check(attacks::tables()) {
+                -MATE_VALUE
+            } else {
+                0
+            };
+            return SearchResult {
+                best_move: None,
+                score,
+                depth: 0,
+                nodes: 0,
+                pv: Vec::new(),
+                multi_pvs: Vec::new(),
+            };
+        }
+
+        let limits = SearchLimits {
+            max_depth: (MAX_PLY - 1) as u32,
+            depth_explicit: false,
+            soft_nodes: Some(soft_nodes.max(1)),
+            max_nodes: Some(hard_nodes.max(soft_nodes.max(1))),
+            threads: 1,
+            ..Default::default()
+        };
+        let budget = TimeBudget {
+            soft_ms: None,
+            hard_ms: None,
+            is_sudden_death_low: false,
+            is_clock_game: false,
+        };
+        let fallback_move = root_moves.as_slice()[0];
+        let root_move_count = root_moves.len();
+        let search_stop = AtomicBool::new(false);
+        let shared_nodes = AtomicU64::new(0);
+        let start_time = Instant::now();
+
+        run_main_thread_inner(
+            pos,
+            history,
+            &self.tt,
+            Some(nnue),
+            &limits,
+            budget,
+            fallback_move,
+            root_move_count,
+            limits.max_depth,
+            &shared_nodes,
+            start_time,
+            stop_flag,
+            &search_stop,
+            false,
+            &mut self.scratch,
+            false,
+        )
+    }
 }

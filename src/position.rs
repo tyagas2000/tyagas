@@ -5,6 +5,11 @@ use crate::zobrist::ZOBRIST;
 
 pub const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
+#[inline(always)]
+fn is_minor_corr_piece(pt: PieceType) -> bool {
+    matches!(pt, PieceType::Knight | PieceType::Bishop | PieceType::King)
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct UndoState {
     pub captured: Option<PieceType>,
@@ -13,6 +18,8 @@ pub struct UndoState {
     pub halfmove_clock: u16,
     pub hash: u64,
     pub pawn_key: u64,
+    pub non_pawn_key: [u64; 2],
+    pub minor_key: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -34,6 +41,8 @@ pub struct Position {
     pub fullmove_number: u16,
     pub hash: u64,
     pub pawn_key: u64,
+    pub non_pawn_key: [u64; 2],
+    pub minor_key: u64,
 }
 
 impl Position {
@@ -50,6 +59,8 @@ impl Position {
             fullmove_number: 1,
             hash: 0,
             pawn_key: 0,
+            non_pawn_key: [0; 2],
+            minor_key: 0,
         }
     }
 
@@ -160,6 +171,8 @@ impl Position {
 
         pos.hash = pos.compute_hash();
         pos.pawn_key = pos.compute_pawn_key();
+        pos.non_pawn_key = pos.compute_non_pawn_keys();
+        pos.minor_key = pos.compute_minor_key();
         Ok(pos)
     }
 
@@ -282,6 +295,34 @@ impl Position {
         pk
     }
 
+    pub fn compute_non_pawn_keys(&self) -> [u64; 2] {
+        let mut npk = [0u64; 2];
+        for c in 0..2 {
+            for pt in 1..6 {
+                let mut bb = self.pieces[c][pt];
+                while bb.is_not_empty() {
+                    let sq = bb.pop_lsb();
+                    npk[c] ^= ZOBRIST.piece_keys[c][pt][sq.index()];
+                }
+            }
+        }
+        npk
+    }
+
+    pub fn compute_minor_key(&self) -> u64 {
+        let mut mk = 0u64;
+        for c in 0..2 {
+            for pt in [PieceType::Knight, PieceType::Bishop, PieceType::King] {
+                let mut bb = self.pieces[c][pt.index()];
+                while bb.is_not_empty() {
+                    let sq = bb.pop_lsb();
+                    mk ^= ZOBRIST.piece_keys[c][pt.index()][sq.index()];
+                }
+            }
+        }
+        mk
+    }
+
     #[inline(always)]
     pub fn king_square(&self, color: Color) -> Square {
         self.pieces[color.index()][PieceType::King.index()].lsb()
@@ -316,10 +357,14 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             pawn_key: self.pawn_key,
+            non_pawn_key: self.non_pawn_key,
+            minor_key: self.minor_key,
         };
 
         let mut h = self.hash;
         let mut pk = self.pawn_key;
+        let mut npk = self.non_pawn_key;
+        let mut mk = self.minor_key;
 
         // Clear old ep hash
         if let Some(old_ep) = self.ep_square {
@@ -329,9 +374,15 @@ impl Position {
 
         // Remove moved piece from `from`
         self.remove_piece(moved_piece, from);
-        h ^= ZOBRIST.piece_keys[us_idx][moved_pt.index()][from.index()];
+        let moved_key_delta = ZOBRIST.piece_keys[us_idx][moved_pt.index()][from.index()];
+        h ^= moved_key_delta;
         if moved_pt == PieceType::Pawn {
-            pk ^= ZOBRIST.piece_keys[us_idx][PieceType::Pawn.index()][from.index()];
+            pk ^= moved_key_delta;
+        } else {
+            npk[us_idx] ^= moved_key_delta;
+            if is_minor_corr_piece(moved_pt) {
+                mk ^= moved_key_delta;
+            }
         }
 
         // Remove captured piece
@@ -353,6 +404,11 @@ impl Position {
             h ^= cap_key_delta;
             if cap_pt == PieceType::Pawn {
                 pk ^= cap_key_delta;
+            } else {
+                npk[them_idx] ^= cap_key_delta;
+                if is_minor_corr_piece(cap_pt) {
+                    mk ^= cap_key_delta;
+                }
             }
         }
 
@@ -364,6 +420,11 @@ impl Position {
         h ^= placed_key_delta;
         if placed_pt == PieceType::Pawn {
             pk ^= placed_key_delta;
+        } else {
+            npk[us_idx] ^= placed_key_delta;
+            if is_minor_corr_piece(placed_pt) {
+                mk ^= placed_key_delta;
+            }
         }
 
         // Handle special moves
@@ -386,8 +447,10 @@ impl Position {
                 let rook = Piece::new(us, PieceType::Rook);
                 self.remove_piece(rook, rook_from);
                 self.put_piece(rook, rook_to);
-                h ^= ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_from.index()];
-                h ^= ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_to.index()];
+                let rook_delta = ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_from.index()]
+                    ^ ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_to.index()];
+                h ^= rook_delta;
+                npk[us_idx] ^= rook_delta;
             }
             Move::QUEEN_CASTLE => {
                 let (rook_from, rook_to) = if us == Color::White {
@@ -398,8 +461,10 @@ impl Position {
                 let rook = Piece::new(us, PieceType::Rook);
                 self.remove_piece(rook, rook_from);
                 self.put_piece(rook, rook_to);
-                h ^= ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_from.index()];
-                h ^= ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_to.index()];
+                let rook_delta = ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_from.index()]
+                    ^ ZOBRIST.piece_keys[us_idx][PieceType::Rook.index()][rook_to.index()];
+                h ^= rook_delta;
+                npk[us_idx] ^= rook_delta;
             }
             _ => {}
         }
@@ -429,6 +494,8 @@ impl Position {
         h ^= ZOBRIST.side_key;
         self.hash = h;
         self.pawn_key = pk;
+        self.non_pawn_key = npk;
+        self.minor_key = mk;
 
         undo
     }
@@ -501,6 +568,8 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_key = undo.pawn_key;
+        self.non_pawn_key = undo.non_pawn_key;
+        self.minor_key = undo.minor_key;
     }
 
     #[inline(always)]
@@ -662,6 +731,22 @@ impl Position {
             return Err(format!(
                 "Pawn Zobrist key mismatch: incremental={:#018x}, computed={:#018x}",
                 self.pawn_key, expected_pawn_key
+            ));
+        }
+
+        let expected_non_pawn_keys = self.compute_non_pawn_keys();
+        if self.non_pawn_key != expected_non_pawn_keys {
+            return Err(format!(
+                "Non-pawn Zobrist key mismatch: incremental={:?}, computed={:?}",
+                self.non_pawn_key, expected_non_pawn_keys
+            ));
+        }
+
+        let expected_minor_key = self.compute_minor_key();
+        if self.minor_key != expected_minor_key {
+            return Err(format!(
+                "Minor Zobrist key mismatch: incremental={:#018x}, computed={:#018x}",
+                self.minor_key, expected_minor_key
             ));
         }
 

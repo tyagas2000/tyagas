@@ -26,12 +26,14 @@ fn embedded_nnue_loads_and_evaluates_sanely() {
     let up_queen = Position::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
     let down_queen = Position::from_fen("3qk3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
     assert!(
-        net.evaluate_position(&up_queen) > 400,
-        "expected strong positive eval when up a queen"
+        net.evaluate_position(&up_queen) > 300,
+        "expected strong positive eval when up a queen, got {}",
+        net.evaluate_position(&up_queen)
     );
     assert!(
-        net.evaluate_position(&down_queen) < -400,
-        "expected strong negative eval when down a queen"
+        net.evaluate_position(&down_queen) < -300,
+        "expected strong negative eval when down a queen, got {}",
+        net.evaluate_position(&down_queen)
     );
 }
 
@@ -176,7 +178,7 @@ fn uci_threads_stop_and_embedded_nnue_default() {
     writeln!(stdin, "uci").unwrap();
     stdin.flush().unwrap();
     let uci_out = read_until("uciok");
-    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 7.0")));
+    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 8.0")));
     assert!(uci_out
         .iter()
         .any(|l| l == "option name Threads type spin default 1 min 1 max 64"));

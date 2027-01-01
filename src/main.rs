@@ -1,10 +1,12 @@
 use std::env;
+use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
 use tyagas::attacks;
+use tyagas::datagen::{self, DatagenConfig, ShuffleConfig};
 use tyagas::nnue;
 use tyagas::perft;
 use tyagas::position::{Position, STARTPOS_FEN};
@@ -35,10 +37,189 @@ const BENCH_POSITIONS: [(&str, &str); 5] = [
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  tyagas [uci]                    Start the UCI protocol loop (default)");
+    eprintln!("  tyagas datagen [options]        Generate self-play bulletformat NNUE data");
+    eprintln!("    --threads <N>                 Worker threads (default: 12)");
+    eprintln!("    --nodes <N>                   Soft node limit per move (default: 3000)");
+    eprintln!("    --positions <N>               Target quiet positions (default: 100000000)");
+    eprintln!("    --out <DIR>                   Output directory for shard_XXXX.data");
+    eprintln!("    --hash <MB>                   Per-thread TT size in MB (default: 16)");
+    eprintln!("    --shard-size <N>              Positions per shard file (default: 5000000)");
+    eprintln!("    --seed <N>                    RNG seed override");
+    eprintln!("    --time-secs <N>               Optional wall-clock limit in seconds");
+    eprintln!("  tyagas shuffle [options]        Out-of-core 2-pass global shuffle for .data files");
+    eprintln!("    --in <PATH>                   Input .data file or directory of shards");
+    eprintln!("    --out <PATH>                  Output .data file or directory");
+    eprintln!("    --buckets <N>                 Temporary bucket files (default: 64, max: 256)");
+    eprintln!("    --shard-size <N>              Positions per output shard (default: 5000000)");
+    eprintln!("    --seed <N>                    RNG seed override");
     eprintln!("  tyagas bench [depth] [threads]  Run fixed-depth multi-core NNUE benchmark");
     eprintln!("  tyagas suite                    Run the standard 5-position Perft suite");
     eprintln!("  tyagas perft <depth> [fen]      Run Perft on startpos or a custom FEN");
     eprintln!("  tyagas divide <depth> [fen]     Run Perft divide on startpos or a custom FEN");
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if raw == "~" {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn parse_datagen_args(args: &[String]) -> DatagenConfig {
+    let mut cfg = DatagenConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: usize| -> String {
+            args.get(idx + 1).cloned().unwrap_or_else(|| {
+                eprintln!("Missing value for {flag}");
+                process::exit(1);
+            })
+        };
+        match flag {
+            "--threads" => {
+                let v = next_val(i);
+                cfg.threads = v.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                    eprintln!("Invalid --threads value: '{v}'");
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "--nodes" => {
+                let v = next_val(i);
+                cfg.nodes = v.parse::<u64>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                    eprintln!("Invalid --nodes value: '{v}'");
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "--positions" => {
+                let v = next_val(i);
+                cfg.target_positions =
+                    v.parse::<u64>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                        eprintln!("Invalid --positions value: '{v}'");
+                        process::exit(1);
+                    });
+                i += 2;
+            }
+            "--out" => {
+                let v = next_val(i);
+                cfg.out_dir = expand_tilde(&v);
+                i += 2;
+            }
+            "--hash" => {
+                let v = next_val(i);
+                cfg.hash_mb = v.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                    eprintln!("Invalid --hash value: '{v}'");
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "--shard-size" => {
+                let v = next_val(i);
+                cfg.shard_size = v.parse::<u64>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                    eprintln!("Invalid --shard-size value: '{v}'");
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "--seed" => {
+                let v = next_val(i);
+                cfg.seed = v.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("Invalid --seed value: '{v}'");
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "--time-secs" => {
+                let v = next_val(i);
+                cfg.time_limit_secs =
+                    Some(v.parse::<u64>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                        eprintln!("Invalid --time-secs value: '{v}'");
+                        process::exit(1);
+                    }));
+                i += 2;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => {
+                eprintln!("Unknown datagen option: '{other}'");
+                print_usage();
+                process::exit(1);
+            }
+        }
+    }
+    cfg
+}
+
+fn parse_shuffle_args(args: &[String]) -> ShuffleConfig {
+    let mut cfg = ShuffleConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: usize| -> String {
+            args.get(idx + 1).cloned().unwrap_or_else(|| {
+                eprintln!("Missing value for {flag}");
+                process::exit(1);
+            })
+        };
+        match flag {
+            "--in" => {
+                cfg.input = expand_tilde(&next_val(i));
+                i += 2;
+            }
+            "--out" => {
+                cfg.output = expand_tilde(&next_val(i));
+                i += 2;
+            }
+            "--buckets" => {
+                let v = next_val(i);
+                cfg.buckets = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| (1..=256).contains(&n))
+                    .unwrap_or_else(|| {
+                        eprintln!("Invalid --buckets value: '{v}' (expected 1..=256)");
+                        process::exit(1);
+                    });
+                i += 2;
+            }
+            "--shard-size" => {
+                let v = next_val(i);
+                cfg.shard_size = v.parse::<u64>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                    eprintln!("Invalid --shard-size value: '{v}'");
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "--seed" => {
+                let v = next_val(i);
+                cfg.seed = v.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("Invalid --seed value: '{v}'");
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => {
+                eprintln!("Unknown shuffle option: '{other}'");
+                print_usage();
+                process::exit(1);
+            }
+        }
+    }
+    cfg
 }
 
 fn parse_depth_and_fen(args: &[String]) -> (u32, String) {
@@ -142,6 +323,20 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("uci") => {
             uci::uci_loop();
+        }
+        Some("datagen") => {
+            let cfg = parse_datagen_args(&args[1..]);
+            if let Err(e) = datagen::run_datagen(&cfg, None) {
+                eprintln!("Datagen error: {e}");
+                process::exit(1);
+            }
+        }
+        Some("shuffle") => {
+            let cfg = parse_shuffle_args(&args[1..]);
+            if let Err(e) = datagen::shuffle_dataset(&cfg) {
+                eprintln!("Shuffle error: {e}");
+                process::exit(1);
+            }
         }
         Some("bench") => {
             let depth = args

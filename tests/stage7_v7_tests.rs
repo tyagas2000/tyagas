@@ -285,7 +285,7 @@ fn uci_reports_v7_dev_and_handles_go_depth() {
     writeln!(stdin, "uci").unwrap();
     stdin.flush().unwrap();
     let uci_out = read_until("uciok");
-    assert!(uci_out.iter().any(|l| l == "id name tyagas 7.0"));
+    assert!(uci_out.iter().any(|l| l == "id name tyagas 8.0"));
 
     writeln!(stdin, "isready").unwrap();
     stdin.flush().unwrap();

@@ -4,6 +4,7 @@
 
 # Large training datasets and temporary logs/configs
 /data/
+/trainer/data/
 *.binpack
 *.zst
 *.log
@@ -11,9 +12,9 @@
 
 # Keep only the embedded default NNUE checkpoint required to build from source
 /trainer/checkpoints/*
-!/trainer/checkpoints/tyagas-512-ob8/
-/trainer/checkpoints/tyagas-512-ob8/*
-!/trainer/checkpoints/tyagas-512-ob8/quantised.bin
+!/trainer/checkpoints/tyagas-v8-kb8-test80/
+/trainer/checkpoints/tyagas-v8-kb8-test80/*
+!/trainer/checkpoints/tyagas-v8-kb8-test80/quantised.bin
 
 # Backup engine binaries and test PGNs
 /chessbot_main

@@ -1,4 +1,4 @@
-# tyagas 7.0 — Rust NNUE Chess Engine
+# tyagas 8.0 — Rust NNUE Chess Engine
 
 [![CI](https://github.com/tyagas2000/tyagas/actions/workflows/ci.yml/badge.svg)](https://github.com/tyagas2000/tyagas/actions/workflows/ci.yml)
 
@@ -13,23 +13,25 @@
 
 - **Board Representation & Move Generation**
   - 64-bit Bitboards with precomputed Magic Bitboards for fast sliding-piece attack lookups.
-  - Full Zobrist hashing (pieces, castling rights, en passant, side to move) plus an incremental Zobrist `pawn_key` for pawn-structure lookups.
+  - Full Zobrist hashing (pieces, castling rights, en passant, side to move) plus incremental Zobrist `pawn_key`, `non_pawn_key[2]`, and `minor_key` for correction history lookups.
   - Complete legal move generation (castling, en passant, promotions, pins, double check), verified with standard Perft suites.
 - **Evaluation (NNUE)**
-  - Perspective-based `(768 → 512)×2 → 1` SCReLU architecture with **8 Material-Count Output Buckets** (`(piece_count - 2) / 4`, clamped to `0..7`), `i16` quantized (`QA = 255`, `QB = 64`, `SCALE = 400`, `803,904` bytes).
-  - Trained on RTX 4060 (CUDA) using `bullet` (`160` superbatches / ~16B positions on `test80-2023-11-nov.binpack`).
-  - Default weights embedded via `include_bytes!` (`trainer/checkpoints/tyagas-512-ob8/quantised.bin`); custom weights can be loaded at runtime via UCI `EvalFile` (~1.6 MB Linux `x86_64` / ~1.4 MB stripped Android ARM64 binary).
-  - Zero-heap incremental accumulator updates on make/unmake with exact `i64` AVX2 SIMD (`x86_64`) and ARM64 NEON / scalar fallback (`aarch64`).
+  - Perspective-based **`(768×8hm → 512)×2 → 1`** SCReLU architecture with **8 Horizontally Mirrored King Buckets** (`sq ^ 7` mirroring when the king is on files `e..=h`) and **8 Material-Count Output Buckets** (`(piece_count - 2) / 4`, clamped to `0..7`), `i16` quantized (`QA = 255`, `QB = 64`, `SCALE = 400`, `6,308,928` bytes).
+  - Trained on RTX 4060 (CUDA) using `bullet` with a shared `l0f` input factoriser merged at export (`240` superbatches on `test80-2023-11-nov.binpack`, final loss `0.041605`).
+  - Default weights embedded via `include_bytes!` (`trainer/checkpoints/tyagas-v8-kb8-test80/quantised.bin`); legacy 1-bucket (`803,904` B) and 8-bucket (`6,308,928` B) weights can also be loaded at runtime via UCI `EvalFile` (~7.0 MB Linux `x86_64` / Windows `x86_64` / stripped Android ARM64 binary).
+  - Zero-heap incremental accumulator updates backed by a **Finny Table** (`[perspective][mirror][bucket]`) for delta refreshes on king bucket/mirror transitions, with cold-path separation keeping the hot loop tight.
+  - Aligned 4× unrolled **x86_64 AVX2** (`_mm256_mullo_epi16` + `_mm256_madd_epi16`, runtime-detected) and **ARM64 NEON** (`vmulq_s16` + `vmlal_s16`) SIMD kernels, verified bit-exact (0 cp diff) against the exact `i64` scalar fallback across all 8 output buckets.
   - Optional `PlayStyle` overlay (`Balanced` has zero overhead).
 - **Search**
   - Negamax + Alpha-Beta with Iterative Deepening and **Dynamic Aspiration Windows** (initial delta `14`, gradual widening `delta += delta / 2 + 5`).
   - Lock-free shared Transposition Table (Exact/Alpha/Beta bounds, mate-score ply adjustment).
   - **Lazy SMP** multi-core search with persistent worker thread pool.
-  - **Continuation History** (1-ply Countermove + 2-ply Follow-up) integrated into both quiet move ordering and LMR.
-  - **Pawn Correction History** (`[2][16384]` table keyed by incremental `pawn_key`) refining static NNUE evaluations in `Balanced` mode.
+  - **Continuation History** (**1-ply + 2-ply + 4-ply**) integrated into both quiet move ordering and LMR.
+  - **Capture History** (`[12][64][6]`) integrated into scaled MVV-LVA move ordering, beta-cutoff bonuses/maluses, and capture SEE pruning thresholds.
+  - **Multi-Component Correction History** (Pawn + White Non-Pawn + Black Non-Pawn + Minor correction tables, normalized weighted blend clamped to `±80 cp` with gravity updates) in `Balanced` mode.
   - **Singular Extensions** (with non-PV double extensions, Multi-Cut, and negative extensions) and **ProbCut** (SEE-filtered tactical verification at non-PV nodes `depth >= 5`).
   - **SEE** (Static Exchange Evaluation with x-ray batteries, en passant, promotion, king recapture checks) for move ordering and pruning.
-  - `improving` heuristic, **RFP** (Reverse Futility Pruning), **IIR** (Internal Iterative Reduction), **NMP** (Null Move Pruning), **LMR** (Late Move Reductions), **LMP** (Late Move Pruning), Check Extensions, Killer Moves, History Heuristic, and Quiescence Search.
+  - `improving` heuristic, **RFP** (Reverse Futility Pruning), **IIR** (Internal Iterative Reduction), **NMP** (Null Move Pruning), **LMR** (Late Move Reductions), **LMP** (Late Move Pruning), **History Pruning**, Check Extensions, Killer Moves, History Heuristic, and Quiescence Search.
   - Sudden-death / Bullet time management (`Move Overhead`, adaptive soft/hard limits, single-move instant exit, low-time protection, `~1024`-node clock polling).
 
 ---
@@ -53,6 +55,10 @@
 
 | Matchup | Games | Score (W-L-D) | Elo Difference | LOS |
 | :--- | :--- | :--- | :--- | :--- |
+| **tyagas 8.0** vs tyagas 7.0 (`8+0.08`, 1t, 32 MB) | 200 | `61-26-113` (`58.75%`) | **`+61.43 ± 33.57`** | `99.99%` |
+| **tyagas 8.0 NNUE (KB8 `test80`)** vs v8 Search Baseline | 200 | `45-36-119` (`52.25%`) | **`+15.65 ± 33.91`** | `81.81%` |
+| **tyagas 8.0-dev Search** vs v8 SIMD Baseline | 200 | `22-16-162` (`51.50%`) | **`+10.43 ± 20.37`** | `84.26%` |
+| **tyagas 8.0-dev SIMD** vs tyagas 7.0 (`8+0.08`, 1t, 32 MB) | 200 | `41-26-133` (`53.75%`) | **`+26.11 ± 27.61`** | `96.88%` |
 | **tyagas 7.0** vs tyagas 6.0 (`8+0.08`, 1t, 32 MB) | 200 | `75-12-113` (`65.75%`) | **`+113.29 ± 34.23`** | `100.00%` |
 | **tyagas 7.0 NNUE (512×2 OB8)** vs v7 Search Baseline (256×2) | 200 | `50-28-122` (`55.50%`) | **`+38.37 ± 29.96`** | `99.44%` |
 | **tyagas 7.0-dev Search** vs tyagas 6.0 (`8+0.08`, 1t, 32 MB) | 200 | `59-9-132` (`62.50%`) | **`+88.74 ± 24.95`** | `100.00%` |
@@ -61,7 +67,7 @@
 | v4 NNUE vs v3 Classical | 40 | `38-2-0` | **`+511.5`** | — |
 | v3 Classical vs v2 Basic | 60 | `54-0-6` | **`+511.5`** | — |
 
-Single-thread depth-11 benchmark (`./target/release/tyagas bench 11 1`): **1895.0 KN/s** (`1,446,892` nodes, `763.53 ms`). Zero crashes, zero illegal moves, and zero time forfeits across all test suites.
+Single-thread depth-11 benchmark (`./target/release/tyagas bench 11 1`): **1941.2 KN/s** (`1,333,710` nodes, `687.05 ms`, **+11.2% NPS** vs `tyagas 7.0`'s `1745.4 KN/s` on the same run). Zero crashes, zero illegal moves, and zero time forfeits across all test suites.
 
 ---
 
@@ -94,6 +100,13 @@ readelf -lW libtyagas.so | grep LOAD
 
 ---
 
-## NNUE Training (`trainer/`)
+## NNUE Training (`trainer/`) & Built-in Self-Play Datagen
 
-The `trainer/` crate uses `bullet_lib` 1.0.0 with CUDA (`trainer/run_train.sh`) to train the `(768 → 512)×2 → 1` (8 output buckets) SCReLU network on `.binpack` / `bulletformat` datasets with checkpoint resume support. See [trainer/README.md](trainer/README.md).
+The engine includes a lock-free multi-threaded `bulletformat` self-play generator (`datagen`, balanced `|eval| <= 300 cp` opening filter + live swap-buffer mixing) and an out-of-core 2-pass global shuffler (`shuffle`):
+
+```bash
+./target/release/tyagas datagen --threads 12 --nodes 3000 --positions 100000000 --out trainer/data/selfplay
+./target/release/tyagas shuffle --in trainer/data/selfplay --out trainer/data/selfplay_shuffled --buckets 64
+```
+
+The `trainer/` crate uses `bullet_lib` 1.0.0 with CUDA (`trainer/run_train.sh`) to train the `(768×8hm → 512)×2 → 1` (8 mirrored king buckets + 8 output buckets + `l0f` input factoriser) SCReLU network on `.binpack` / `bulletformat` datasets with checkpoint resume support. See [trainer/README.md](trainer/README.md).

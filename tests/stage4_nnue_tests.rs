@@ -291,7 +291,7 @@ fn nnue_search_and_uci_evalfile_flow() {
     writeln!(stdin, "uci").unwrap();
     stdin.flush().unwrap();
     let uci_out = read_until("uciok");
-    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 7.0")));
+    assert!(uci_out.iter().any(|l| l.starts_with("id name tyagas 8.0")));
     assert!(uci_out
         .iter()
         .any(|l| l == "option name EvalFile type string default <embedded>"));
